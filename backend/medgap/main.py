@@ -543,17 +543,34 @@ def stock_events(limit: int = Query(20, ge=1, le=100), user=Depends(current_user
 
 
 @app.get("/api/forecast")
-def forecast(medicine_id: str = "", user=Depends(current_user)):
+def forecast(medicine_id: str = "", pharmacy_id: str = "", user=Depends(current_user)):
     medicine = mongo.medicines.find_one({"_id": medicine_id})
     if not medicine:
         raise HTTPException(404, "Medicine not found")
     start = datetime.now(timezone.utc) - timedelta(days=70)
-    pipeline = [{"$match": {"medicine_id": medicine_id, "date": {"$gte": start}}},
+    sales_site_ids = set(mongo.sales_events.distinct("pharmacy_id", {"medicine_id": medicine_id, "date": {"$gte": start}}))
+    inv_site_ids = {r["pharmacy_id"] for r in mongo.inventory.find({"medicine_id": medicine_id}, {"pharmacy_id": 1})}
+    site_ids = sales_site_ids | inv_site_ids
+    pharm_docs = list(mongo.pharmacies.find({"_id": {"$in": list(site_ids)}} if site_ids else {}, {"_id": 1, "name": 1, "type": 1, "city": 1}).sort("name", 1))
+    locations = [{"id": p["_id"], "name": p["name"], "type": p.get("type", "pharmacy"), "city": p.get("city", "—"),
+                  "has_sales": p["_id"] in sales_site_ids} for p in pharm_docs]
+    selected_site = next((loc for loc in locations if loc["id"] == pharmacy_id), None) if pharmacy_id else None
+    if pharmacy_id and not selected_site:
+        raise HTTPException(404, "Care location not found for this medicine")
+
+    match = {"medicine_id": medicine_id, "date": {"$gte": start}}
+    if selected_site:
+        match["pharmacy_id"] = selected_site["id"]
+    pipeline = [{"$match": match},
                 {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$date"}}, "demand": {"$sum": "$quantity_sold"}}}, {"$sort": {"_id": 1}}]
     history = [{"date": x["_id"], "demand": int(x["demand"])} for x in mongo.sales_events.aggregate(pipeline)]
+    location_label = (f"{selected_site['name']} ({selected_site['type'].title()} · {selected_site['city']})"
+                      if selected_site else f"All care locations ({len(locations)} site{'s' if len(locations) != 1 else ''})")
     if not history:
-        return {"medicine": medicine["name"], "medicine_id": medicine_id, "history": [], "forecast": [],
-                "days_until_stockout": None, "mape": None, "confidence": "Unavailable", "daily_network_demand": 0,
+        return {"medicine": medicine["name"], "medicine_id": medicine_id, "pharmacy_id": selected_site["id"] if selected_site else "",
+                "pharmacy_name": selected_site["name"] if selected_site else None, "location_label": location_label,
+                "locations": locations, "history": [], "forecast": [], "days_until_stockout": None,
+                "tightest_location": None, "mape": None, "confidence": "Unavailable", "daily_network_demand": 0,
                 "anomalies": [], "no_history": True}
     values = [x["demand"] for x in history]
     training = values[-30:]
@@ -569,17 +586,24 @@ def forecast(medicine_id: str = "", user=Depends(current_user)):
     validation_mean = sum(validation_train) / max(len(validation_train), 1)
     mape = sum(abs(a - validation_mean) / max(a, 1) for a in test_actual) / len(test_actual) * 100 if test_actual else 0
     site_demand = demand_by_site(30)
-    site_stock = [x for x in stock_rows() if x["medicine_id"] == medicine_id]
-    days_stockout = round(min((x["quantity"] / max(site_demand.get((x["pharmacy_id"], medicine_id), .1), .1) for x in site_stock)), 1) if site_stock else None
+    site_stock = [x for x in stock_rows() if x["medicine_id"] == medicine_id and (not selected_site or x["pharmacy_id"] == selected_site["id"])]
+    days_stockout = None
+    tightest_location = None
+    if site_stock:
+        scored = [(round(x["quantity"] / max(site_demand.get((x["pharmacy_id"], medicine_id), .1), .1), 1), x["pharmacy"]) for x in site_stock]
+        days_stockout, tightest_location = min(scored, key=lambda item: item[0])
     anomalies = []
     for idx, item in enumerate(history):
-        if idx >= 30:
+        if idx >= 1:
             previous = [x["demand"] for x in history[max(0, idx - 30):idx]]
-            mean = sum(previous) / len(previous)
-            if item["demand"] > mean * 1.8 and item["demand"] - mean > 5:
+            mean = min(sum(previous) / len(previous), _median(previous))
+            if mean > 0 and item["demand"] > mean * 1.8 and item["demand"] - mean > 5:
                 anomalies.append({**item, "baseline": round(mean, 1), "multiple": round(item["demand"] / max(mean, .1), 1)})
-    return {"medicine": medicine["name"], "medicine_id": medicine_id, "history": history[-42:], "forecast": predictions,
-            "days_until_stockout": days_stockout, "mape": round(min(mape, 999), 1), "confidence": "78–122%",
+    return {"medicine": medicine["name"], "medicine_id": medicine_id, "pharmacy_id": selected_site["id"] if selected_site else "",
+            "pharmacy_name": selected_site["name"] if selected_site else None, "location_label": location_label,
+            "locations": locations, "history": history[-42:], "forecast": predictions,
+            "days_until_stockout": days_stockout, "tightest_location": tightest_location,
+            "mape": round(min(mape, 999), 1), "confidence": "78–122%",
             "daily_network_demand": round(baseline, 1), "anomalies": anomalies[-8:]}
 
 
