@@ -53,16 +53,26 @@ def encode(value):
     return value
 
 
+def _median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
 def sync_low_stock_alert(pharmacy_id, medicine_id, quantity, reorder_level, med_name=None, pharm_name=None, reopen=True):
     alert_id = f"ALT-LOW-{pharmacy_id}-{medicine_id}"
     now = datetime.now(timezone.utc)
+    med = None
+    if not reorder_level or not med_name:
+        med = mongo.medicines.find_one({"_id": medicine_id}, {"name": 1, "reorder_level": 1}) or {}
+    if not reorder_level:
+        reorder_level = int(med.get("reorder_level", 0))
     existing = mongo.alerts.find_one({"_id": alert_id}, {"status": 1})
     if quantity <= reorder_level and (reorder_level > 0 or quantity == 0):
         if existing and not reopen:
             return None
         if not med_name:
-            med = mongo.medicines.find_one({"_id": medicine_id}, {"name": 1}) or {}
-            med_name = med.get("name", medicine_id)
+            med_name = (med or {}).get("name", medicine_id)
         if not pharm_name:
             pharm = mongo.pharmacies.find_one({"_id": pharmacy_id}, {"name": 1}) or {}
             pharm_name = pharm.get("name", pharmacy_id)
@@ -142,7 +152,7 @@ def ensure_workspace_alerts(rows=None):
                 if idx < 1:
                     continue
                 prev = [q for _, q in series[max(0, idx - 30):idx]]
-                baseline = sum(prev) / len(prev)
+                baseline = min(sum(prev) / len(prev), _median(prev))
                 if baseline > 0 and qty > baseline * 1.8 and qty - baseline > 5:
                     alert_id = f"ALT-SPK-{pid}-{mid}-{day_str}"
                     med_name = meds_map.get(mid, mid)
@@ -394,25 +404,36 @@ def create_sales_event(body: SalesEventCreate, user=Depends(current_user)):
     if not medicine or not pharmacy:
         raise HTTPException(404, "Choose a medicine and location that exist in this workspace")
     event_date = body.date.astimezone(timezone.utc)
-    mongo.sales_events.insert_one({**body.model_dump(), "date": event_date, "created_at": datetime.now(timezone.utc)})
+    now = datetime.now(timezone.utc)
+    mongo.sales_events.insert_one({**body.model_dump(), "date": event_date, "created_at": now})
+    day_str = event_date.date().isoformat()
     start = event_date - timedelta(days=30)
-    previous = list(mongo.sales_events.aggregate([
-        {"$match": {"medicine_id": body.medicine_id, "pharmacy_id": body.pharmacy_id, "date": {"$gte": start, "$lt": event_date}}},
+    daily_rows = list(mongo.sales_events.aggregate([
+        {"$match": {"medicine_id": body.medicine_id, "pharmacy_id": body.pharmacy_id, "date": {"$gte": start}}},
         {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$date"}}, "demand": {"$sum": "$quantity_sold"}}},
+        {"$sort": {"_id": 1}},
     ]))
+    previous_days = [row["demand"] for row in daily_rows if row["_id"] < day_str]
+    if not previous_days:
+        earlier_same_day = list(mongo.sales_events.find(
+            {"medicine_id": body.medicine_id, "pharmacy_id": body.pharmacy_id, "date": {"$gte": start, "$lt": event_date}},
+            {"quantity_sold": 1},
+        ))
+        previous_days = [int(r.get("quantity_sold", 0)) for r in earlier_same_day if int(r.get("quantity_sold", 0)) > 0]
+    day_total = next((row["demand"] for row in daily_rows if row["_id"] == day_str), body.quantity_sold)
     triggered = None
-    if len(previous) >= 1:
-        baseline = sum(row["demand"] for row in previous) / len(previous)
-        if baseline > 0 and body.quantity_sold > baseline * 1.8 and body.quantity_sold - baseline > 5:
-            day_str = event_date.date().isoformat()
+    if previous_days:
+        baseline = min(sum(previous_days) / len(previous_days), _median(previous_days))
+        check_qty = body.quantity_sold if len(daily_rows) == 1 else max(body.quantity_sold, day_total)
+        if baseline > 0 and check_qty > baseline * 1.8 and check_qty - baseline > 5:
             alert_id = f"ALT-SPK-{body.pharmacy_id}-{body.medicine_id}-{day_str}"
             title = f"Unusual demand for {medicine['name']}"
-            message = f"{body.quantity_sold} units were recorded at {pharmacy['name']}, above the recent daily baseline of {baseline:.1f}."
+            message = f"{check_qty} units were recorded at {pharmacy['name']} on {day_str}, above the recent daily baseline of {baseline:.1f}."
             mongo.alerts.update_one(
                 {"_id": alert_id},
-                {"$setOnInsert": {"_id": alert_id, "type": "demand_spike", "severity": "high",
-                    "title": title, "medicine_id": body.medicine_id, "medicine_name": medicine["name"],
-                    "message": message, "created_at": datetime.now(timezone.utc), "status": "open", "pharmacy_id": body.pharmacy_id}},
+                {"$set": {"type": "demand_spike", "severity": "high", "title": title, "medicine_id": body.medicine_id,
+                          "medicine_name": medicine["name"], "message": message, "created_at": now,
+                          "status": "open", "pharmacy_id": body.pharmacy_id}},
                 upsert=True,
             )
             triggered = {"id": alert_id, "title": title, "severity": "high", "message": message}
