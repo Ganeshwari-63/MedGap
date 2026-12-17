@@ -237,14 +237,35 @@ def create_inventory(body: InventoryCreate, user=Depends(current_user)):
     pharmacy = mongo.pharmacies.find_one({"_id": body.pharmacy_id})
     if not medicine or not pharmacy:
         raise HTTPException(404, "Choose a medicine and location that exist in this workspace")
-    inventory_id = f"INV-{body.pharmacy_id}-{body.medicine_id}"
-    document = {"_id": inventory_id, **body.model_dump(), "updated_at": datetime.now(timezone.utc)}
-    try:
-        mongo.inventory.insert_one(document)
-    except Exception:
-        raise HTTPException(409, "A stock position already exists for this medicine and location")
+    now = datetime.now(timezone.utc)
     key = f"stock:{body.pharmacy_id}:{body.medicine_id}"
-    redis_client.hset(key, mapping={"quantity": body.quantity, "reorder_level": body.reorder_level, "updated_at": document["updated_at"].isoformat()})
+    existing = mongo.inventory.find_one({"pharmacy_id": body.pharmacy_id, "medicine_id": body.medicine_id})
+    if existing:
+        if not redis_client.exists(key):
+            redis_client.hset(key, mapping={"quantity": existing.get("quantity", 0), "reorder_level": existing.get("reorder_level", 0)})
+        quantity = int(redis_client.hincrby(key, "quantity", body.quantity))
+        if quantity < 0:
+            quantity = 0
+            redis_client.hset(key, "quantity", quantity)
+        reorder_level = body.reorder_level if body.reorder_level > 0 else int(existing.get("reorder_level", 0))
+        redis_client.hset(key, mapping={"reorder_level": reorder_level, "updated_at": now.isoformat()})
+        redis_client.xadd("stock_events", {"pharmacy_id": body.pharmacy_id, "medicine_id": body.medicine_id, "delta": body.quantity,
+                                           "quantity": quantity, "reason": "Restocked from Workspace setup", "actor": user["email"], "at": now.isoformat()}, maxlen=5000, approximate=True)
+        redis_client.publish("alerts", f"stock|{body.pharmacy_id}|{body.medicine_id}|{quantity}")
+        if quantity > 0:
+            redis_client.sadd(f"avail:{body.medicine_id}", body.pharmacy_id)
+        else:
+            redis_client.srem(f"avail:{body.medicine_id}", body.pharmacy_id)
+        risk = min(100, max(0, int((1 - quantity / max(reorder_level, 1)) * 70 + 20)))
+        redis_client.zadd("risk:ranking", {f"{body.pharmacy_id}|{body.medicine_id}": risk})
+        mongo.inventory.update_one({"_id": existing["_id"]}, {"$set": {"quantity": quantity, "reorder_level": reorder_level, "updated_at": now}})
+        with graph_driver.session() as session:
+            session.run("MATCH (m:Medicine {id:$mid}), (p:Pharmacy {id:$pid}) MERGE (m)-[r:STOCKS]->(p) SET r.quantity=$quantity", mid=body.medicine_id, pid=body.pharmacy_id, quantity=quantity)
+        return {"id": existing["_id"], "quantity": quantity, "updated": True}
+    inventory_id = f"INV-{body.pharmacy_id}-{body.medicine_id}"
+    document = {"_id": inventory_id, **body.model_dump(), "updated_at": now}
+    mongo.inventory.insert_one(document)
+    redis_client.hset(key, mapping={"quantity": body.quantity, "reorder_level": body.reorder_level, "updated_at": now.isoformat()})
     if body.quantity > 0:
         redis_client.sadd(f"avail:{body.medicine_id}", body.pharmacy_id)
     else:
