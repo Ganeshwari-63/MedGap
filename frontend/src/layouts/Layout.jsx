@@ -1,6 +1,6 @@
 import medgapLogo from '../assets/medgap-logo-cropped.png'
-import { useEffect, useState } from 'react'
-import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { useCallback, useEffect, useState } from 'react'
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { Activity, ArrowUpRight, Bell, Boxes, ChevronLeft, ChevronRight, Command, FlaskConical, GitBranch, LayoutDashboard, LogOut, Menu, PackageSearch, Settings, Shield, Truck, UserRound, X } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { api } from '../services/api'
@@ -29,10 +29,36 @@ export default function Layout() {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [health, setHealth] = useState(null)
   const [alertCount, setAlertCount] = useState(0)
+  const [liveAlert, setLiveAlert] = useState(null)
   const location = useLocation()
+  const navigate = useNavigate()
   const { user, logout } = useAuth()
   const page = titles[location.pathname] || titles['/']
-  useEffect(() => { api('/api/health').then(setHealth).catch(() => setHealth(null)); api('/api/alerts?status=open').then(r => setAlertCount(r.items.length)).catch(() => setAlertCount(0)) }, [location.pathname])
+  const refreshStatus = useCallback(() => {
+    api('/api/health').then(setHealth).catch(() => setHealth(null))
+    api('/api/alerts?status=open').then(r => setAlertCount(r.items.length)).catch(() => setAlertCount(0))
+  }, [])
+  useEffect(() => { refreshStatus() }, [location.pathname, refreshStatus])
+  useEffect(() => {
+    const onRefresh = () => refreshStatus()
+    const onTriggered = e => {
+      refreshStatus()
+      if (e.detail) setLiveAlert(e.detail)
+    }
+    window.addEventListener('medgap:refresh-alerts', onRefresh)
+    window.addEventListener('medgap:alert-triggered', onTriggered)
+    window.addEventListener('focus', onRefresh)
+    return () => {
+      window.removeEventListener('medgap:refresh-alerts', onRefresh)
+      window.removeEventListener('medgap:alert-triggered', onTriggered)
+      window.removeEventListener('focus', onRefresh)
+    }
+  }, [refreshStatus])
+  useEffect(() => {
+    if (!liveAlert) return
+    const timer = setTimeout(() => setLiveAlert(null), 8000)
+    return () => clearTimeout(timer)
+  }, [liveAlert])
   const down = health ? Object.values(health.databases || {}).filter(x => x.status !== 'connected').length : null
   const nav = <>
     <div className="brand"><img className="brand-logo" src={medgapLogo} alt="MedGap" style={{ width: collapsed ? 40 : 72, height: collapsed ? 35 : 62, objectFit: "contain", flexShrink: 0 }} /><button className="collapse-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}>{collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}</button></div>
@@ -45,7 +71,8 @@ export default function Layout() {
     <aside className={`sidebar ${mobileOpen ? 'mobile-open' : ''}`}>{nav}</aside>
     {mobileOpen && <button className="mobile-backdrop" onClick={() => setMobileOpen(false)} aria-label="Close navigation"><X /></button>}
     <main className="main-shell">
-      <header className="topbar"><div className="top-left"><button className="mobile-menu icon-button" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu /></button><div className="crumb"><img className="mobile-brand-logo" src={medgapLogo} alt="MedGap" /><span className="desktop-brand-name">MedGap</span><span className="crumb-slash">/</span><b>{page[0]}</b></div></div><div className="top-actions"><span className={`live-indicator ${down === null || down ? 'degraded' : ''}`}><i />{down === null ? 'Checking systems' : down ? 'System degraded' : 'Systems operational'}</span><button className="icon-button notification-button" onClick={() => location.pathname === '/alerts' ? null : window.location.assign('/alerts')} aria-label="Open alerts"><Bell size={18} />{alertCount > 0 && <i />}</button><div className="top-avatar">{(user?.full_name || 'M')[0].toUpperCase()}</div></div></header>
+      <header className="topbar"><div className="top-left"><button className="mobile-menu icon-button" onClick={() => setMobileOpen(true)} aria-label="Open navigation"><Menu /></button><div className="crumb"><img className="mobile-brand-logo" src={medgapLogo} alt="MedGap" /><span className="desktop-brand-name">MedGap</span><span className="crumb-slash">/</span><b>{page[0]}</b></div></div><div className="top-actions"><span className={`live-indicator ${down === null || down ? 'degraded' : ''}`}><i />{down === null ? 'Checking systems' : down ? 'System degraded' : 'Systems operational'}</span><button className="icon-button notification-button" onClick={() => navigate('/alerts')} title={alertCount ? `${alertCount} open alert(s)` : 'Alerts'} aria-label="Open alerts"><Bell size={18} />{alertCount > 0 && <span className="bell-badge">{alertCount > 99 ? '99+' : alertCount}</span>}</button><div className="top-avatar">{(user?.full_name || 'M')[0].toUpperCase()}</div></div></header>
+      {liveAlert && <div className="live-alert-toast" role="status"><Bell size={16} /><div><b>{liveAlert.title}</b><span>{liveAlert.message}</span></div><button className="button button-small button-outline" onClick={() => { setLiveAlert(null); navigate('/alerts') }}>View alerts</button><button className="icon-button" onClick={() => setLiveAlert(null)} aria-label="Dismiss alert"><X size={15} /></button></div>}
       <div className="page-content"><div className="page-heading"><div><div className="eyebrow">{page[1]}</div><h1>{page[0]}</h1></div></div><Outlet /></div>
       <footer className="footer"><span>MedGap <span className="footer-dot">·</span> Gaps Found Early.</span><span>Your supply workspace</span></footer>
     </main>

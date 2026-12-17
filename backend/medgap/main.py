@@ -59,7 +59,7 @@ def sync_low_stock_alert(pharmacy_id, medicine_id, quantity, reorder_level, med_
     existing = mongo.alerts.find_one({"_id": alert_id}, {"status": 1})
     if quantity <= reorder_level and (reorder_level > 0 or quantity == 0):
         if existing and not reopen:
-            return
+            return None
         if not med_name:
             med = mongo.medicines.find_one({"_id": medicine_id}, {"name": 1}) or {}
             med_name = med.get("name", medicine_id)
@@ -69,73 +69,96 @@ def sync_low_stock_alert(pharmacy_id, medicine_id, quantity, reorder_level, med_
         severity = "high" if quantity == 0 else "medium"
         title = f"Out of stock: {med_name}" if quantity == 0 else f"Low stock: {med_name}"
         message = f"{pharm_name} has {quantity} units on hand (reorder level {reorder_level})."
+        doc = {"type": "low_stock", "severity": severity, "title": title, "medicine_id": medicine_id,
+               "medicine_name": med_name, "pharmacy_id": pharmacy_id, "message": message}
         if existing:
-            mongo.alerts.update_one({"_id": alert_id}, {"$set": {"severity": severity, "title": title, "message": message, "status": "open", "updated_at": now}})
+            mongo.alerts.update_one({"_id": alert_id}, {"$set": {**doc, "status": "open", "created_at": now, "updated_at": now}})
         else:
-            mongo.alerts.insert_one({"_id": alert_id, "type": "low_stock", "severity": severity, "title": title,
-                                     "medicine_id": medicine_id, "medicine_name": med_name, "pharmacy_id": pharmacy_id,
-                                     "message": message, "created_at": now, "status": "open"})
+            mongo.alerts.update_one(
+                {"_id": alert_id},
+                {"$setOnInsert": {"_id": alert_id, **doc, "created_at": now, "status": "open"}},
+                upsert=True,
+            )
+        return {"id": alert_id, "title": title, "severity": severity, "message": message}
     elif existing and existing.get("status") != "resolved":
         mongo.alerts.update_one({"_id": alert_id}, {"$set": {"status": "resolved", "updated_at": now}})
+    return None
 
 
 def sync_delivery_alert(delivery_id, supplier_id, status, delay_days, supplier_name=None, created_at=None):
     if status != "delayed":
-        return
+        return None
     alert_id = f"ALT-DEL-{delivery_id}"
-    if mongo.alerts.find_one({"_id": alert_id}, {"_id": 1}):
-        return
     if not supplier_name:
         sup = mongo.suppliers.find_one({"_id": supplier_id}, {"name": 1}) or {}
         supplier_name = sup.get("name", supplier_id)
     severity = "high" if delay_days >= 4 else "medium"
-    mongo.alerts.insert_one({
-        "_id": alert_id, "type": "delivery_delay", "severity": severity,
-        "title": f"Delayed delivery: {supplier_name}", "medicine_id": supplier_id,
-        "medicine_name": supplier_name, "message": f"Delivery from {supplier_name} was delayed by {delay_days} day(s).",
-        "created_at": created_at or datetime.now(timezone.utc), "status": "open",
-    })
+    title = f"Delayed delivery: {supplier_name}"
+    message = f"Delivery from {supplier_name} was delayed by {delay_days} day(s)."
+    mongo.alerts.update_one(
+        {"_id": alert_id},
+        {"$setOnInsert": {
+            "_id": alert_id, "type": "delivery_delay", "severity": severity,
+            "title": title, "medicine_id": supplier_id,
+            "medicine_name": supplier_name, "message": message,
+            "created_at": created_at or datetime.now(timezone.utc), "status": "open",
+        }},
+        upsert=True,
+    )
+    return {"id": alert_id, "title": title, "severity": severity, "message": message}
 
 
 def ensure_workspace_alerts(rows=None):
-    rows = rows if rows is not None else stock_rows()
-    for row in rows:
-        sync_low_stock_alert(row["pharmacy_id"], row["medicine_id"], row["quantity"], row["reorder_level"],
-                             med_name=row["medicine"], pharm_name=row["pharmacy"], reopen=False)
-    suppliers_map = {s["_id"]: s.get("name", s["_id"]) for s in mongo.suppliers.find({}, {"name": 1})}
-    for d in mongo.deliveries.find({"status": "delayed"}):
-        sync_delivery_alert(d["_id"], d["supplier_id"], d["status"], d.get("delay_days", 0),
-                            supplier_name=suppliers_map.get(d["supplier_id"]), created_at=d.get("created_at"))
+    try:
+        rows = rows if rows is not None else stock_rows()
+        for row in rows:
+            sync_low_stock_alert(row["pharmacy_id"], row["medicine_id"], row["quantity"], row["reorder_level"],
+                                 med_name=row["medicine"], pharm_name=row["pharmacy"], reopen=False)
+    except Exception:
+        log.exception("Failed syncing low-stock alerts")
+    try:
+        suppliers_map = {s["_id"]: s.get("name", s["_id"]) for s in mongo.suppliers.find({}, {"name": 1})}
+        for d in mongo.deliveries.find({"status": "delayed"}):
+            sync_delivery_alert(d["_id"], d["supplier_id"], d["status"], d.get("delay_days", 0),
+                                supplier_name=suppliers_map.get(d["supplier_id"]), created_at=d.get("created_at"))
+    except Exception:
+        log.exception("Failed syncing delivery alerts")
     # Backfill demand spike alerts from existing sales_events history regardless of insertion order.
-    meds_map = {m["_id"]: m.get("name", m["_id"]) for m in mongo.medicines.find({}, {"name": 1})}
-    pharms_map = {p["_id"]: p.get("name", p["_id"]) for p in mongo.pharmacies.find({}, {"name": 1})}
-    daily_docs = list(mongo.sales_events.aggregate([
-        {"$group": {"_id": {"pharmacy_id": "$pharmacy_id", "medicine_id": "$medicine_id",
-                            "day": {"$dateToString": {"format": "%Y-%m-%d", "date": "$date"}}},
-                    "demand": {"$sum": "$quantity_sold"}}},
-        {"$sort": {"_id.day": 1}},
-    ]))
-    grouped = {}
-    for row in daily_docs:
-        key = (row["_id"]["pharmacy_id"], row["_id"]["medicine_id"])
-        grouped.setdefault(key, []).append((row["_id"]["day"], row["demand"]))
-    for (pid, mid), series in grouped.items():
-        for idx, (day_str, qty) in enumerate(series):
-            if idx < 2:
-                continue
-            prev = [q for _, q in series[max(0, idx - 30):idx]]
-            baseline = sum(prev) / len(prev)
-            if qty > baseline * 1.8 and qty - baseline > 5:
-                alert_id = f"ALT-SPK-{pid}-{mid}-{day_str}"
-                if not mongo.alerts.find_one({"_id": alert_id}, {"_id": 1}):
+    try:
+        meds_map = {m["_id"]: m.get("name", m["_id"]) for m in mongo.medicines.find({}, {"name": 1})}
+        pharms_map = {p["_id"]: p.get("name", p["_id"]) for p in mongo.pharmacies.find({}, {"name": 1})}
+        daily_docs = list(mongo.sales_events.aggregate([
+            {"$group": {"_id": {"pharmacy_id": "$pharmacy_id", "medicine_id": "$medicine_id",
+                                "day": {"$dateToString": {"format": "%Y-%m-%d", "date": "$date"}}},
+                        "demand": {"$sum": "$quantity_sold"}}},
+            {"$sort": {"_id.day": 1}},
+        ]))
+        grouped = {}
+        for row in daily_docs:
+            key = (row["_id"]["pharmacy_id"], row["_id"]["medicine_id"])
+            grouped.setdefault(key, []).append((row["_id"]["day"], row["demand"]))
+        for (pid, mid), series in grouped.items():
+            for idx, (day_str, qty) in enumerate(series):
+                if idx < 1:
+                    continue
+                prev = [q for _, q in series[max(0, idx - 30):idx]]
+                baseline = sum(prev) / len(prev)
+                if baseline > 0 and qty > baseline * 1.8 and qty - baseline > 5:
+                    alert_id = f"ALT-SPK-{pid}-{mid}-{day_str}"
                     med_name = meds_map.get(mid, mid)
                     pharm_name = pharms_map.get(pid, pid)
-                    mongo.alerts.insert_one({
-                        "_id": alert_id, "type": "demand_spike", "severity": "high",
-                        "title": f"Unusual demand for {med_name}", "medicine_id": mid, "medicine_name": med_name,
-                        "message": f"{qty} units were recorded at {pharm_name} on {day_str}, above the recent daily baseline of {baseline:.1f}.",
-                        "created_at": datetime.now(timezone.utc), "status": "open", "pharmacy_id": pid,
-                    })
+                    mongo.alerts.update_one(
+                        {"_id": alert_id},
+                        {"$setOnInsert": {
+                            "_id": alert_id, "type": "demand_spike", "severity": "high",
+                            "title": f"Unusual demand for {med_name}", "medicine_id": mid, "medicine_name": med_name,
+                            "message": f"{qty} units were recorded at {pharm_name} on {day_str}, above the recent daily baseline of {baseline:.1f}.",
+                            "created_at": datetime.now(timezone.utc), "status": "open", "pharmacy_id": pid,
+                        }},
+                        upsert=True,
+                    )
+    except Exception:
+        log.exception("Failed syncing demand spike alerts")
 
 
 def stock_rows():
@@ -346,8 +369,8 @@ def create_inventory(body: InventoryCreate, user=Depends(current_user)):
         mongo.inventory.update_one({"_id": existing["_id"]}, {"$set": {"quantity": quantity, "reorder_level": reorder_level, "updated_at": now}})
         with graph_driver.session() as session:
             session.run("MATCH (m:Medicine {id:$mid}), (p:Pharmacy {id:$pid}) MERGE (m)-[r:STOCKS]->(p) SET r.quantity=$quantity", mid=body.medicine_id, pid=body.pharmacy_id, quantity=quantity)
-        sync_low_stock_alert(body.pharmacy_id, body.medicine_id, quantity, reorder_level, med_name=medicine.get("name"), pharm_name=pharmacy.get("name"))
-        return {"id": existing["_id"], "quantity": quantity, "updated": True}
+        triggered = sync_low_stock_alert(body.pharmacy_id, body.medicine_id, quantity, reorder_level, med_name=medicine.get("name"), pharm_name=pharmacy.get("name"))
+        return {"id": existing["_id"], "quantity": quantity, "updated": True, "alert": triggered}
     inventory_id = f"INV-{body.pharmacy_id}-{body.medicine_id}"
     document = {"_id": inventory_id, **body.model_dump(), "updated_at": now}
     mongo.inventory.insert_one(document)
@@ -360,8 +383,8 @@ def create_inventory(body: InventoryCreate, user=Depends(current_user)):
     redis_client.zadd("risk:ranking", {f"{body.pharmacy_id}|{body.medicine_id}": risk})
     with graph_driver.session() as session:
         session.run("MATCH (m:Medicine {id:$mid}), (p:Pharmacy {id:$pid}) MERGE (m)-[r:STOCKS]->(p) SET r.quantity=$quantity", mid=body.medicine_id, pid=body.pharmacy_id, quantity=body.quantity)
-    sync_low_stock_alert(body.pharmacy_id, body.medicine_id, body.quantity, body.reorder_level, med_name=medicine.get("name"), pharm_name=pharmacy.get("name"))
-    return {"id": inventory_id, "quantity": body.quantity}
+    triggered = sync_low_stock_alert(body.pharmacy_id, body.medicine_id, body.quantity, body.reorder_level, med_name=medicine.get("name"), pharm_name=pharmacy.get("name"))
+    return {"id": inventory_id, "quantity": body.quantity, "alert": triggered}
 
 
 @app.post("/api/sales-events", status_code=201)
@@ -377,17 +400,23 @@ def create_sales_event(body: SalesEventCreate, user=Depends(current_user)):
         {"$match": {"medicine_id": body.medicine_id, "pharmacy_id": body.pharmacy_id, "date": {"$gte": start, "$lt": event_date}}},
         {"$group": {"_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$date"}}, "demand": {"$sum": "$quantity_sold"}}},
     ]))
-    if len(previous) >= 2:
+    triggered = None
+    if len(previous) >= 1:
         baseline = sum(row["demand"] for row in previous) / len(previous)
-        if body.quantity_sold > baseline * 1.8 and body.quantity_sold - baseline > 5:
+        if baseline > 0 and body.quantity_sold > baseline * 1.8 and body.quantity_sold - baseline > 5:
             day_str = event_date.date().isoformat()
             alert_id = f"ALT-SPK-{body.pharmacy_id}-{body.medicine_id}-{day_str}"
-            if not mongo.alerts.find_one({"_id": alert_id}, {"_id": 1}):
-                mongo.alerts.insert_one({"_id": alert_id, "type": "demand_spike", "severity": "high",
-                    "title": f"Unusual demand for {medicine['name']}", "medicine_id": body.medicine_id, "medicine_name": medicine["name"],
-                    "message": f"{body.quantity_sold} units were recorded at {pharmacy['name']}, above the recent daily baseline of {baseline:.1f}.",
-                    "created_at": datetime.now(timezone.utc), "status": "open", "pharmacy_id": body.pharmacy_id})
-    return {"message": "Sales record saved"}
+            title = f"Unusual demand for {medicine['name']}"
+            message = f"{body.quantity_sold} units were recorded at {pharmacy['name']}, above the recent daily baseline of {baseline:.1f}."
+            mongo.alerts.update_one(
+                {"_id": alert_id},
+                {"$setOnInsert": {"_id": alert_id, "type": "demand_spike", "severity": "high",
+                    "title": title, "medicine_id": body.medicine_id, "medicine_name": medicine["name"],
+                    "message": message, "created_at": datetime.now(timezone.utc), "status": "open", "pharmacy_id": body.pharmacy_id}},
+                upsert=True,
+            )
+            triggered = {"id": alert_id, "title": title, "severity": "high", "message": message}
+    return {"message": "Sales record saved", "alert": triggered}
 
 
 @app.post("/api/deliveries", status_code=201)
@@ -398,8 +427,8 @@ def create_delivery(body: DeliveryCreate, user=Depends(current_user)):
     delivery_id = f"DEL-{secrets.token_hex(6).upper()}"
     now = datetime.now(timezone.utc)
     mongo.deliveries.insert_one({"_id": delivery_id, **body.model_dump(), "created_at": now})
-    sync_delivery_alert(delivery_id, body.supplier_id, body.status, body.delay_days, supplier_name=supplier.get("name"), created_at=now)
-    return {"id": delivery_id}
+    triggered = sync_delivery_alert(delivery_id, body.supplier_id, body.status, body.delay_days, supplier_name=supplier.get("name"), created_at=now)
+    return {"id": delivery_id, "alert": triggered}
 
 
 @app.get("/api/dashboard/summary")
@@ -482,8 +511,8 @@ def create_stock_event(body: StockEvent, user=Depends(current_user)):
     mongo.inventory.update_one({"_id": record["_id"]}, {"$set": {"quantity": quantity, "updated_at": now}})
     with graph_driver.session() as session:
         session.run("MATCH (m:Medicine {id:$medicine_id})-[r:STOCKS]->(p:Pharmacy {id:$pharmacy_id}) SET r.quantity=$quantity", pharmacy_id=body.pharmacy_id, medicine_id=body.medicine_id, quantity=quantity)
-    sync_low_stock_alert(body.pharmacy_id, body.medicine_id, quantity, record.get("reorder_level", 0))
-    return {"event_id": event_id, "quantity": quantity, "key": key, "updated_at": now.isoformat(), "stream": "stock_events"}
+    triggered = sync_low_stock_alert(body.pharmacy_id, body.medicine_id, quantity, record.get("reorder_level", 0))
+    return {"event_id": event_id, "quantity": quantity, "key": key, "updated_at": now.isoformat(), "stream": "stock_events", "alert": triggered}
 
 
 @app.get("/api/stock-events")
