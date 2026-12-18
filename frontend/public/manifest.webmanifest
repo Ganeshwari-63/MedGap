@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "MedGap — Gaps Found Early",
+  "short_name": "MedGap",
+  "description": "Medicine supply intelligence — track live stock, forecast demand, and monitor supplier risk.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F7F8FB",
+  "theme_color": "#3D5D91",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
